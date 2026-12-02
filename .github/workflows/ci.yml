@@ -39,6 +39,23 @@ jobs:
       - name: Run helper cargo fmt
         run: cargo fmt --manifest-path crates/openjd-sessions/src/helper/Cargo.toml --all -- --check
 
+  public-api-diff:
+    name: Public API diff (script tests, workflow lint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test scripts/public_api_diff.py
+        run: python3 -m unittest discover -s scripts -p 'test_public_api_diff.py'
+      # The comment workflows have write access to PRs, so they must stay
+      # free of zizmor findings. The other workflows are not checked yet.
+      - name: Lint the PR comment workflows with zizmor
+        run: >-
+          pipx run zizmor==1.33.1 --offline
+          .github/workflows/public_api_diff.yml
+          .github/workflows/public_api_diff_trigger.yml
+
   cargo-deny:
     name: cargo-deny (licenses, advisories, bans, sources)
     runs-on: ubuntu-latest
@@ -69,6 +86,56 @@ jobs:
       - name: Check copyright headers
         run: bash scripts/check_copyright_headers.sh
 
+  # Checks the committed public API listings (specs/<crate>/public-api*.txt)
+  # against the code, so quality-criteria Q2's "every public item, with its
+  # signature" is enforced mechanically instead of by review. openjd-sessions'
+  # API differs between Unix and Windows, so this runs on both. macOS shares
+  # the Unix cfg and is not checked separately.
+  public-api:
+    name: Public API listings (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      # Pinned together with cargo-public-api, which reads rustdoc's unstable
+      # JSON format. Keep in sync with TOOLCHAIN in scripts/check_public_api.sh.
+      PUBLIC_API_TOOLCHAIN: nightly-2026-07-09
+      CARGO_PUBLIC_API_VERSION: 0.52.0
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the pinned nightly toolchain
+        shell: bash
+        run: rustup toolchain install "$PUBLIC_API_TOOLCHAIN" --profile minimal
+      # The installed binary lives in ~/.cargo/bin, which no other cache
+      # covers. Keyed on the exact version, so it is rebuilt only on a bump.
+      - name: Restore cargo-public-api
+        id: public-api-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-public-api*
+          key: cargo-public-api-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PUBLIC_API_VERSION }}
+      - name: Install cargo-public-api
+        if: steps.public-api-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo install cargo-public-api --locked --version "$CARGO_PUBLIC_API_VERSION"
+      - name: Check public API listings
+        shell: bash
+        run: bash scripts/check_public_api.sh
+      # On drift, regenerate this OS's listings and upload them, so a
+      # contributor without this OS can commit the result after reviewing it.
+      - name: Regenerate listings on failure
+        if: failure()
+        shell: bash
+        run: bash scripts/check_public_api.sh --update
+      - name: Upload regenerated listings
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: public-api-listings-${{ matrix.os }}
+          path: specs/*/public-api*.txt
+
   # Build, test, and conformance share a single release-profile target/ cache.
   # This avoids maintaining separate debug and release caches for the same
   # workspace and keeps the total cache footprint well under 10 GB.
@@ -82,9 +149,8 @@ jobs:
     # workspace-only rebuilds, with no measurable change in test run time
     # (the slow tests wait on subprocesses, not CPU). Setting it via env
     # keeps output in target/release/, which build.rs (helper binary) and
-    # the artifact upload rely on. clippy-all-features and
-    # cross-user-windows must use the same value to reuse this job's cache,
-    # and the value is part of the cache key.
+    # the artifact upload rely on. cross-user-windows must use the same
+    # value to reuse this job's cache, and the value is part of the cache key.
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
     strategy:
@@ -142,7 +208,7 @@ jobs:
       # feature-unified dep graph. This also produces the release binary
       # at target/release/openjd as a side effect, so no explicit
       # `cargo build` step is needed before uploading the artifact.
-      # openjd-for-js is a wasm32 crate built in its own job below; compiling
+      # openjd-for-js is a wasm32 crate built, linted and tested in its own job below; compiling
       # it natively here wastes ~45-60s recompiling wasm-bindgen, js-sys,
       # web-sys, and serde-wasm-bindgen.
       - name: Restore helper manifest
@@ -150,8 +216,15 @@ jobs:
         run: cp crates/openjd-sessions/src/helper/Cargo.bundled.toml crates/openjd-sessions/src/helper/Cargo.toml
       - name: Build workspace (lib, bin, tests)
         run: cargo test --release --workspace --exclude openjd-for-js --all-targets --no-run
+      # Linux lints with every feature on, so optional-feature code (the
+      # openjd-snapshots `bench` binary, openjd-sessions `fuzzing` and
+      # `test-utils`) is checked on every PR. On Linux no code is compiled
+      # only with a feature off, so this covers everything the default-feature
+      # run would. macOS and Windows keep default features, which lints the
+      # Windows code that `test-utils` changes (openjd-sessions'
+      # `win32_permissions` visibility) the way it ships.
       - name: Run cargo clippy
-        run: cargo clippy --release --all-targets --workspace --exclude openjd-for-js -- -D warnings
+        run: cargo clippy --release --all-targets --workspace --exclude openjd-for-js ${{ matrix.os == 'ubuntu-latest' && '--all-features' || '' }} -- -D warnings
       - name: Run helper clippy
         run: cargo clippy --release --manifest-path crates/openjd-sessions/src/helper/Cargo.toml -- -D warnings
       # Use cargo-nextest for the workspace test step. Nextest runs each
@@ -254,47 +327,6 @@ jobs:
             crates/openjd-sessions/src/helper/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  # Full-feature clippy exercises optional-feature code paths (like the
-  # openjd-snapshots `bench` feature that pulls in clap, rand, tempfile, and
-  # aws-config). It adds ~1-2 minutes on top of the regular clippy run and
-  # rarely surfaces issues the feature-unified clippy misses, so run it only
-  # on `main` pushes instead of gating every PR on it.
-  clippy-all-features:
-    name: Clippy (all features)
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    # Must match build-test so its cache is reusable.
-    env:
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Install rust stable with clippy
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup override set stable
-      - name: Compute rustc hash
-        id: rustc
-        shell: bash
-        run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      # Restore-only: build-test(ubuntu) owns the cache write. Saving from
-      # here too would race with that job on pushes to main.
-      - name: Restore build-test cache (read-only)
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            crates/openjd-sessions/src/helper/target
-          key: rust-release-o${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-ubuntu-latest-${{ steps.rustc.outputs.hash }}-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            rust-release-o${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-ubuntu-latest-${{ steps.rustc.outputs.hash }}-${{ hashFiles('.cargo/config.toml') }}-
-            rust-release-o${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-ubuntu-latest-${{ steps.rustc.outputs.hash }}-
-            rust-release-o${{ env.CARGO_PROFILE_RELEASE_OPT_LEVEL }}-ubuntu-latest-
-      - name: Run cargo clippy (all features)
-        run: cargo clippy --release --all-features --all-targets --workspace --exclude openjd-for-js -- -D warnings
-
   conformance:
     name: Conformance (${{ matrix.os }})
     needs: build-test
@@ -325,7 +357,7 @@ jobs:
           repository: OpenJobDescription/openjd-specifications
           path: openjd-specifications
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.2.0
+        uses: astral-sh/setup-uv@v10.4.0
       - name: Run conformance tests (Unix)
         if: runner.os != 'Windows'
         working-directory: openjd-specifications/conformance-tests
@@ -494,7 +526,8 @@ jobs:
         run: net user openjdtestuser /delete
         shell: cmd
 
-  # Builds the openjd-for-js crate as WebAssembly and runs its vitest suite.
+  # Builds the openjd-for-js crate as WebAssembly and runs its vitest suite,
+  # and lints and tests the crate's Rust side.
   # Kept in a separate job with its own cache so that the wasm32 build doesn't
   # interleave with the native workspace builds in `build-test`. The main
   # workspace jobs explicitly `--exclude openjd-for-js` to avoid recompiling
@@ -502,17 +535,20 @@ jobs:
   openjd-for-js:
     name: openjd-for-js (WASM + JS tests)
     runs-on: ubuntu-latest
+    env:
+      # Must match the wasm-bindgen crate version in Cargo.lock exactly.
+      WASM_BINDGEN_VERSION: 0.2.130
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install rust stable with wasm32 target
+      - name: Install rust stable with wasm32 target and clippy
         shell: bash
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component clippy
           rustup override set stable
           rustup target add wasm32-unknown-unknown
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
       # Restore on every run, save only on pushes to main (see build-test).
       - name: Restore cargo cache
         id: cache
@@ -522,11 +558,25 @@ jobs:
             ~/.cargo/bin/wasm-bindgen
             ~/.cargo/registry
             target
-          key: wasm-${{ hashFiles('Cargo.lock') }}
+          key: wasm-rs-${{ env.WASM_BINDGEN_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      # A cached binary of another version is replaced, not reused.
       - name: Install wasm-bindgen-cli
-        run: which wasm-bindgen || cargo install wasm-bindgen-cli --version 0.2.128
+        run: |
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
+            cargo install --force wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          fi
+          wasm-bindgen --version
       - name: Install JS deps
         run: cd crates/openjd-for-js && npm install
+      # The workspace clippy and test jobs exclude this crate, so its Rust
+      # side is checked here: clippy for the host (which also covers its
+      # tests) and for wasm32 (what ships), then the host-run Rust tests.
+      - name: Clippy (host and wasm32)
+        run: |
+          cargo clippy --release -p openjd-for-js --all-targets -- -D warnings
+          cargo clippy --release -p openjd-for-js --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --release -p openjd-for-js
       - name: Build WASM + generate JS bindings
         run: cd crates/openjd-for-js && npm run build
       - name: Run JS tests
